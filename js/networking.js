@@ -1,4 +1,4 @@
-import { gameState, positionPlayerInCircle, startChase, endChase } from './game.js';
+import { gameState, positionPlayerInCircle, startChase, endChase, checkForConsensus } from './game.js';
 import { createPlayerModel, updatePlayersFromPresence } from './player.js';
 import { updateUI } from './ui.js';
 import { playQuackSound, playGooseSound, showTapEffect } from './effects.js';
@@ -15,6 +15,11 @@ export function subscribeToGameEvents() {
     // Subscribe to presence changes
     room.subscribePresence((presence) => {
         updatePlayersFromPresence();
+        
+        // Check for consensus votes
+        if (gameState.consensus && gameState.consensus.active) {
+            checkForConsensus();
+        }
     });
     
     // Subscribe to room state changes
@@ -57,6 +62,21 @@ function updateGameFromRoomState() {
     for (const clientId in slots) {
         const slotIndex = slots[clientId];
         positionPlayerInCircle(clientId, slotIndex);
+    }
+    
+    // Update voting state
+    const voting = room.roomState.voting || {};
+    if (voting.active) {
+        if (!gameState.consensus.active) {
+            gameState.consensus.active = true;
+            gameState.timer.active = true;
+            gameState.timer.endTime = voting.endTime;
+            gameState.consensus.votingComplete = false;
+        }
+        gameState.consensus.votes = voting.votes || {};
+    } else if (gameState.consensus.active) {
+        gameState.consensus.active = false;
+        gameState.timer.active = false;
     }
     
     // Update UI
