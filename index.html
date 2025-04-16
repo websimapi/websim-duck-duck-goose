@@ -1,0 +1,699 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Duck Duck Goose</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            font-family: Arial, sans-serif;
+        }
+        canvas {
+            display: block;
+        }
+        #ui {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            color: white;
+            background-color: rgba(0,0,0,0.5);
+            padding: 10px;
+            border-radius: 5px;
+            pointer-events: none;
+        }
+        #instructions {
+            position: absolute;
+            bottom: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            color: white;
+            background-color: rgba(0,0,0,0.7);
+            padding: 15px;
+            border-radius: 5px;
+            max-width: 500px;
+            text-align: center;
+        }
+    </style>
+</head>
+<body>
+    <div id="ui">
+        <div id="status">Connecting...</div>
+        <div id="role"></div>
+        <div id="players"></div>
+    </div>
+    <div id="instructions">
+        <h3>Duck Duck Goose</h3>
+        <p>If you're "it" (standing): Walk around the circle and tap players' heads.</p>
+        <p>Left-click = "Duck" (quack sound) | Right-click = "Goose!" (chase begins)</p>
+        <p>If you're selected as goose: Run around the circle to avoid being caught!</p>
+        <p>Controls: WASD to move, Mouse to look, Click to tap</p>
+    </div>
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://cdn.jsdelivr.net/npm/three@0.152.2/build/three.module.js",
+                "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.152.2/examples/jsm/"
+            }
+        }
+    </script>
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+        // Game state
+        const gameState = {
+            isInitialized: false,
+            players: {},
+            circle: {
+                radius: 5,
+                positions: {}
+            },
+            it: null,
+            goose: null,
+            chaseActive: false
+        };
+
+        // Setup Three.js
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x87CEEB);
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.body.appendChild(renderer.domElement);
+
+        // Add lights
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+        scene.add(ambientLight);
+        const directionalLight = new THREE.DirectionalLight(0xffffff, 0.8);
+        directionalLight.position.set(10, 20, 10);
+        scene.add(directionalLight);
+
+        // Create ground
+        const groundGeometry = new THREE.CircleGeometry(10, 32);
+        const groundMaterial = new THREE.MeshStandardMaterial({ 
+            color: 0x7CFC00,
+            roughness: 0.8,
+            metalness: 0.2
+        });
+        const ground = new THREE.Mesh(groundGeometry, groundMaterial);
+        ground.rotation.x = -Math.PI / 2;
+        scene.add(ground);
+
+        // Add orbit controls for development/testing
+        const controls = new OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true;
+        controls.dampingFactor = 0.05;
+        camera.position.set(0, 5, 10);
+        controls.update();
+
+        // Websocket Connection
+        const room = new WebsimSocket();
+        
+        // Initialize game
+        async function initGame() {
+            await room.initialize();
+            console.log("Connected with client ID:", room.clientId);
+            document.getElementById("status").textContent = `Connected as: ${room.peers[room.clientId].username}`;
+            
+            // Initialize room state if we're the first player
+            if (Object.keys(room.roomState).length === 0) {
+                room.updateRoomState({
+                    gameStarted: false,
+                    itPlayerId: null,
+                    goosePlayerId: null,
+                    chaseActive: false,
+                    playerPositions: {},
+                    playerSlots: {}
+                });
+            }
+            
+            // Initialize our presence
+            room.updatePresence({
+                position: { x: 0, y: 0, z: 0 },
+                rotation: { y: 0 },
+                isIt: false,
+                isGoose: false,
+                isSitting: true,
+                slotIndex: -1 // Will be assigned when joining the circle
+            });
+            
+            subscribeToGameEvents();
+            initPlayerModel();
+            joinGame();
+            gameState.isInitialized = true;
+        }
+        
+        // Create player meshes
+        function initPlayerModel() {
+            // Simple player model for now - can be replaced with actual 3D models
+            const playerGeometry = new THREE.CapsuleGeometry(0.5, 1, 4, 8);
+            const playerMaterial = new THREE.MeshStandardMaterial({ color: 0x2194ce });
+            
+            Object.keys(room.peers).forEach(clientId => {
+                if (!(clientId in gameState.players)) {
+                    const playerMesh = new THREE.Mesh(playerGeometry, playerMaterial.clone());
+                    playerMesh.name = clientId;
+                    scene.add(playerMesh);
+                    
+                    // Add a head to tap
+                    const headGeometry = new THREE.SphereGeometry(0.35, 16, 16);
+                    const headMaterial = new THREE.MeshStandardMaterial({ color: 0xffa500 });
+                    const head = new THREE.Mesh(headGeometry, headMaterial);
+                    head.position.y = 1;
+                    playerMesh.add(head);
+                    
+                    gameState.players[clientId] = {
+                        mesh: playerMesh,
+                        head: head,
+                        username: room.peers[clientId].username,
+                        isIt: false,
+                        isGoose: false,
+                        isSitting: true,
+                        slotIndex: -1
+                    };
+                }
+            });
+        }
+        
+        // Join the game and get assigned to a slot in the circle
+        function joinGame() {
+            const slots = room.roomState.playerSlots || {};
+            const availableSlots = [];
+            
+            // Find available slots (0 to maximum players)
+            const maxPlayers = 12;
+            for (let i = 0; i < maxPlayers; i++) {
+                let taken = false;
+                for (const clientId in slots) {
+                    if (slots[clientId] === i) {
+                        taken = true;
+                        break;
+                    }
+                }
+                if (!taken) {
+                    availableSlots.push(i);
+                }
+            }
+            
+            // Assign a slot to this player
+            if (availableSlots.length > 0) {
+                const mySlot = availableSlots[0];
+                
+                // Update room state with our slot
+                const updatedSlots = { ...slots };
+                updatedSlots[room.clientId] = mySlot;
+                room.updateRoomState({ playerSlots: updatedSlots });
+                
+                // Update our presence with slot info
+                room.updatePresence({ slotIndex: mySlot });
+                
+                // If no IT player exists and we have at least 3 players, assign someone to be IT
+                if (!room.roomState.itPlayerId && Object.keys(updatedSlots).length >= 3) {
+                    // Select a random player to be IT
+                    const players = Object.keys(updatedSlots);
+                    const randomPlayer = players[Math.floor(Math.random() * players.length)];
+                    room.updateRoomState({ 
+                        itPlayerId: randomPlayer,
+                        gameStarted: true 
+                    });
+                    
+                    // If we are selected, update our presence
+                    if (randomPlayer === room.clientId) {
+                        room.updatePresence({ 
+                            isIt: true,
+                            isSitting: false
+                        });
+                    }
+                }
+                
+                console.log(`Joined game in slot ${mySlot}`);
+                positionPlayerInCircle(room.clientId, mySlot);
+            } else {
+                console.log("No available slots!");
+            }
+        }
+        
+        // Position a player in the circle based on their slot
+        function positionPlayerInCircle(clientId, slotIndex) {
+            const totalSlots = 12; // Maximum number of players
+            const angle = (slotIndex / totalSlots) * Math.PI * 2;
+            const x = Math.sin(angle) * gameState.circle.radius;
+            const z = Math.cos(angle) * gameState.circle.radius;
+            
+            // Store the position in the game state
+            gameState.circle.positions[clientId] = { x, z, angle };
+            
+            // Update the player mesh position
+            if (gameState.players[clientId]) {
+                gameState.players[clientId].mesh.position.set(x, 0.75, z);
+                gameState.players[clientId].mesh.rotation.y = angle + Math.PI; // Face center
+                gameState.players[clientId].slotIndex = slotIndex;
+                
+                // If this is our player, update presence
+                if (clientId === room.clientId) {
+                    room.updatePresence({ 
+                        position: { x, y: 0.75, z },
+                        rotation: { y: angle + Math.PI }
+                    });
+                }
+            }
+        }
+        
+        // Subscribe to all necessary game events
+        function subscribeToGameEvents() {
+            // Subscribe to presence changes
+            room.subscribePresence((presence) => {
+                updatePlayersFromPresence();
+            });
+            
+            // Subscribe to room state changes
+            room.subscribeRoomState((roomState) => {
+                updateGameFromRoomState();
+            });
+            
+            // Handle presence update requests (getting tapped)
+            room.subscribePresenceUpdateRequests((updateRequest, fromClientId) => {
+                handlePresenceUpdateRequest(updateRequest, fromClientId);
+            });
+            
+            // Handle game events
+            room.onmessage = (event) => {
+                const data = event.data;
+                switch (data.type) {
+                    case "duck":
+                        playQuackSound();
+                        showTapEffect(data.targetId);
+                        break;
+                    case "goose":
+                        playGooseSound();
+                        startChase(data.targetId, fromClientId);
+                        break;
+                    case "caught":
+                        endChase(data.gooseId);
+                        break;
+                }
+            };
+        }
+        
+        function updatePlayersFromPresence() {
+            for (const clientId in room.presence) {
+                const playerPresence = room.presence[clientId];
+                
+                // Create player if they don't exist
+                if (!gameState.players[clientId] && room.peers[clientId]) {
+                    initPlayerModel();
+                }
+                
+                // Update existing player
+                if (gameState.players[clientId]) {
+                    // Update role
+                    gameState.players[clientId].isIt = playerPresence.isIt || false;
+                    gameState.players[clientId].isGoose = playerPresence.isGoose || false;
+                    gameState.players[clientId].isSitting = playerPresence.isSitting !== false;
+                    
+                    // Update position if they're moving (IT or Goose)
+                    if (!gameState.players[clientId].isSitting && playerPresence.position) {
+                        gameState.players[clientId].mesh.position.x = playerPresence.position.x;
+                        gameState.players[clientId].mesh.position.y = playerPresence.position.y;
+                        gameState.players[clientId].mesh.position.z = playerPresence.position.z;
+                    }
+                    
+                    // Update rotation
+                    if (playerPresence.rotation) {
+                        gameState.players[clientId].mesh.rotation.y = playerPresence.rotation.y;
+                    }
+                    
+                    // Update appearance based on role
+                    updatePlayerAppearance(clientId);
+                }
+            }
+            
+            // Update UI
+            updateUI();
+        }
+        
+        function updateGameFromRoomState() {
+            // Update game state
+            gameState.it = room.roomState.itPlayerId;
+            gameState.goose = room.roomState.goosePlayerId;
+            gameState.chaseActive = room.roomState.chaseActive || false;
+            
+            // Position players in the circle based on their slots
+            const slots = room.roomState.playerSlots || {};
+            for (const clientId in slots) {
+                const slotIndex = slots[clientId];
+                positionPlayerInCircle(clientId, slotIndex);
+            }
+            
+            // Update UI
+            updateUI();
+        }
+        
+        function updatePlayerAppearance(clientId) {
+            const player = gameState.players[clientId];
+            if (!player) return;
+            
+            // IT is red
+            if (player.isIt) {
+                player.mesh.material.color.set(0xff0000);
+                player.mesh.position.y = 0.75;
+            } 
+            // Goose is yellow
+            else if (player.isGoose) {
+                player.mesh.material.color.set(0xffff00);
+                player.mesh.position.y = 0.75;
+            } 
+            // Sitting players are blue and lower to the ground
+            else {
+                player.mesh.material.color.set(0x2194ce);
+                player.mesh.position.y = 0.5;
+            }
+        }
+        
+        function updateUI() {
+            const statusEl = document.getElementById("status");
+            const roleEl = document.getElementById("role");
+            const playersEl = document.getElementById("players");
+            
+            // Update connection status
+            statusEl.textContent = `Connected as: ${room.peers[room.clientId]?.username || 'Unknown'}`;
+            
+            // Update role
+            if (gameState.it === room.clientId) {
+                roleEl.textContent = "You are IT - Tap players' heads!";
+            } else if (gameState.goose === room.clientId) {
+                roleEl.textContent = "You are the GOOSE - Run!";
+            } else {
+                roleEl.textContent = "You are sitting in the circle. Wait to be tapped.";
+            }
+            
+            // Update player list
+            playersEl.innerHTML = "";
+            for (const clientId in gameState.players) {
+                const player = gameState.players[clientId];
+                const role = player.isIt ? "IT" : (player.isGoose ? "GOOSE" : "Sitting");
+                const playerEl = document.createElement("div");
+                playerEl.textContent = `${player.username}: ${role}`;
+                playersEl.appendChild(playerEl);
+            }
+        }
+        
+        // Handle input to move the player
+        let moveForward = false;
+        let moveBackward = false;
+        let moveLeft = false;
+        let moveRight = false;
+        let rotateLeft = false;
+        let rotateRight = false;
+
+        document.addEventListener('keydown', (event) => {
+            switch (event.code) {
+                case 'KeyW': moveForward = true; break;
+                case 'KeyS': moveBackward = true; break;
+                case 'KeyA': moveLeft = true; break;
+                case 'KeyD': moveRight = true; break;
+                case 'ArrowLeft': rotateLeft = true; break;
+                case 'ArrowRight': rotateRight = true; break;
+            }
+        });
+
+        document.addEventListener('keyup', (event) => {
+            switch (event.code) {
+                case 'KeyW': moveForward = false; break;
+                case 'KeyS': moveBackward = false; break;
+                case 'KeyA': moveLeft = false; break;
+                case 'KeyD': moveRight = false; break;
+                case 'ArrowLeft': rotateLeft = false; break;
+                case 'ArrowRight': rotateRight = false; break;
+            }
+        });
+        
+        // Handle clicking to tap other players
+        renderer.domElement.addEventListener('mousedown', (event) => {
+            // Only allow tapping if you're IT
+            if (gameState.it !== room.clientId) return;
+            
+            // Determine if it's a right or left click
+            const isRightClick = event.button === 2;
+            
+            // Raycast to find clicked player
+            const raycaster = new THREE.Raycaster();
+            const mouse = new THREE.Vector2(
+                (event.clientX / window.innerWidth) * 2 - 1,
+                -(event.clientY / window.innerHeight) * 2 + 1
+            );
+            
+            raycaster.setFromCamera(mouse, camera);
+            
+            // Get all heads of sitting players
+            const tappableHeads = [];
+            for (const clientId in gameState.players) {
+                if (clientId !== room.clientId && gameState.players[clientId].isSitting) {
+                    tappableHeads.push(gameState.players[clientId].head);
+                }
+            }
+            
+            const intersects = raycaster.intersectObjects(tappableHeads);
+            
+            if (intersects.length > 0) {
+                const targetHead = intersects[0].object;
+                const targetPlayer = Object.keys(gameState.players).find(
+                    id => gameState.players[id].head === targetHead
+                );
+                
+                if (targetPlayer) {
+                    if (isRightClick) {
+                        // Right click = Goose!
+                        room.send({
+                            type: "goose",
+                            targetId: targetPlayer
+                        });
+                        // Send update request to the goose
+                        room.requestPresenceUpdate(targetPlayer, {
+                            type: "becomeGoose"
+                        });
+                        // Update room state
+                        room.updateRoomState({
+                            goosePlayerId: targetPlayer,
+                            chaseActive: true
+                        });
+                    } else {
+                        // Left click = Duck
+                        room.send({
+                            type: "duck",
+                            targetId: targetPlayer
+                        });
+                    }
+                }
+            }
+        });
+        
+        // Prevent context menu on right-click
+        renderer.domElement.addEventListener('contextmenu', (event) => {
+            event.preventDefault();
+        });
+        
+        function handlePresenceUpdateRequest(updateRequest, fromClientId) {
+            if (updateRequest.type === "becomeGoose") {
+                // Change our state to be the goose
+                room.updatePresence({
+                    isGoose: true,
+                    isSitting: false
+                });
+            } else if (updateRequest.type === "caught") {
+                // We (the goose) were caught
+                room.updatePresence({
+                    isGoose: false,
+                    isIt: true,
+                    isSitting: false
+                });
+            }
+        }
+        
+        function playQuackSound() {
+            const quack = new Audio("https://freesound.org/data/previews/418/418509_7909707-lq.mp3");
+            quack.volume = 0.5;
+            quack.play();
+        }
+        
+        function playGooseSound() {
+            // Use the Web Speech API for TTS
+            const msg = new SpeechSynthesisUtterance("Goose!");
+            msg.volume = 1;
+            window.speechSynthesis.speak(msg);
+        }
+        
+        function showTapEffect(targetId) {
+            if (gameState.players[targetId]) {
+                const head = gameState.players[targetId].head;
+                // Simple scale animation for the tap effect
+                const originalScale = { x: 1, y: 1, z: 1 };
+                const expandedScale = { x: 1.3, y: 1.3, z: 1.3 };
+                
+                head.scale.set(expandedScale.x, expandedScale.y, expandedScale.z);
+                
+                setTimeout(() => {
+                    head.scale.set(originalScale.x, originalScale.y, originalScale.z);
+                }, 200);
+            }
+        }
+        
+        function startChase(gooseId, itId) {
+            // Logic for starting the chase
+            console.log(`Chase started! ${gooseId} is the goose running from ${itId}`);
+        }
+        
+        function endChase(gooseId) {
+            // Logic for ending the chase
+            console.log(`Chase ended! ${gooseId} was caught`);
+            room.updateRoomState({
+                itPlayerId: gooseId,
+                goosePlayerId: null,
+                chaseActive: false
+            });
+        }
+        
+        // Check for collision between IT and the GOOSE
+        function checkCollision() {
+            if (!gameState.chaseActive || !gameState.it || !gameState.goose) return;
+            
+            const itPlayer = gameState.players[gameState.it];
+            const goosePlayer = gameState.players[gameState.goose];
+            
+            if (!itPlayer || !goosePlayer) return;
+            
+            const itPos = itPlayer.mesh.position;
+            const goosePos = goosePlayer.mesh.position;
+            
+            const distance = itPos.distanceTo(goosePos);
+            
+            // If they're close enough, collision occurred
+            if (distance < 1.2) {
+                // IT caught the goose!
+                room.send({
+                    type: "caught",
+                    gooseId: gameState.goose
+                });
+                
+                if (gameState.it === room.clientId) {
+                    // If we're IT, we caught the goose, so we sit down in the goose's spot
+                    const gooseSlot = goosePlayer.slotIndex;
+                    room.updatePresence({
+                        isIt: false,
+                        isSitting: true,
+                        slotIndex: gooseSlot
+                    });
+                    
+                    // Request the goose to become IT
+                    room.requestPresenceUpdate(gameState.goose, {
+                        type: "caught"
+                    });
+                }
+            }
+        }
+
+        // Animation loop
+        function animate() {
+            requestAnimationFrame(animate);
+            
+            if (gameState.isInitialized) {
+                // Update player movement if we're IT or Goose
+                const clientPresence = room.presence[room.clientId] || {};
+                if (!clientPresence.isSitting) {
+                    let moved = false;
+                    let position = {
+                        x: gameState.players[room.clientId]?.mesh.position.x || 0,
+                        y: gameState.players[room.clientId]?.mesh.position.y || 0.75,
+                        z: gameState.players[room.clientId]?.mesh.position.z || 0
+                    };
+                    
+                    let rotation = {
+                        y: gameState.players[room.clientId]?.mesh.rotation.y || 0
+                    };
+                    
+                    // Handle rotation
+                    if (rotateLeft) {
+                        rotation.y += 0.05;
+                        moved = true;
+                    }
+                    if (rotateRight) {
+                        rotation.y -= 0.05;
+                        moved = true;
+                    }
+                    
+                    // Handle movement
+                    const speed = 0.1;
+                    const direction = new THREE.Vector3();
+                    
+                    if (moveForward) {
+                        direction.z = -1;
+                    }
+                    if (moveBackward) {
+                        direction.z = 1;
+                    }
+                    if (moveLeft) {
+                        direction.x = -1;
+                    }
+                    if (moveRight) {
+                        direction.x = 1;
+                    }
+                    
+                    if (direction.length() > 0) {
+                        direction.normalize();
+                        moved = true;
+                        
+                        // Apply rotation to movement direction
+                        direction.applyAxisAngle(new THREE.Vector3(0, 1, 0), rotation.y);
+                        
+                        position.x += direction.x * speed;
+                        position.z += direction.z * speed;
+                        
+                        // Keep players within the game area
+                        const maxDistance = 9;
+                        const distanceFromCenter = Math.sqrt(position.x * position.x + position.z * position.z);
+                        
+                        if (distanceFromCenter > maxDistance) {
+                            const scale = maxDistance / distanceFromCenter;
+                            position.x *= scale;
+                            position.z *= scale;
+                        }
+                    }
+                    
+                    // Update our presence if we moved
+                    if (moved) {
+                        room.updatePresence({
+                            position,
+                            rotation
+                        });
+                    }
+                }
+                
+                // Check for collision between IT and Goose
+                checkCollision();
+                
+                // Update visuals
+                updatePlayersFromPresence();
+            }
+            
+            controls.update();
+            renderer.render(scene, camera);
+        }
+
+        // Handle window resizing
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        // Start the game
+        initGame();
+        animate();
+    </script>
+<script defer src="https://static.cloudflareinsights.com/beacon.min.js/v8c78df7c7c0f484497ecbca7046644da1771523124516" integrity="sha512-8DS7rgIrAmghBFwoOTujcf6D9rXvH8xm8JQ1Ja01h9QX8EzXldiszufYa4IFfKdLUKTTrnSFXLDkUEOTrZQ8Qg==" data-cf-beacon='{"version":"2024.11.0","token":"4c6229722a6346bc8eb5cb0e5eae5d41","server_timing":{"name":{"cfCacheStatus":true,"cfEdge":true,"cfExtPri":true,"cfL4":true,"cfOrigin":true,"cfSpeedBrain":true},"location_startswith":null}}' crossorigin="anonymous"></script>
+</body>
+</html>
+
